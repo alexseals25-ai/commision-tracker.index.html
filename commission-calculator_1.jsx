@@ -1,623 +1,437 @@
-import { useState, useEffect, useMemo } from "react";
-
-// ============================================================================
-// PAY PLAN CONSTANTS — Hyundai of Cumming
-// ============================================================================
-const ANNUAL_DRAW = 33000;
-const MONTHLY_DRAW = ANNUAL_DRAW / 12;
+import React, { useState, useMemo } from "react";
+import { Plus, Trash2, Car, DollarSign } from "lucide-react";
 
 const TIERS = [
-  { label: "Tier 1", min: 1,  max: 9,  frontPct: 0.20, backPct: 0.00, mini: 150 },
-  { label: "Tier 2", min: 10, max: 14, frontPct: 0.25, backPct: 0.04, mini: 200 },
-  { label: "Tier 3", min: 15, max: 20, frontPct: 0.28, backPct: 0.05, mini: 250 },
-  { label: "Tier 4", min: 21, max: Infinity, frontPct: 0.30, backPct: 0.06, mini: 300 },
+  { min: 0, max: 10, rate: 0.15, mini: 350, label: "0–10" },
+  { min: 10.5, max: 15, rate: 0.16, mini: 400, label: "10.5–15" },
+  { min: 15.5, max: 20, rate: 0.17, mini: 450, label: "15.5–20" },
+  { min: 20.5, max: Infinity, rate: 0.18, mini: 500, label: "20.5+" },
 ];
 
-const VOLUME_BONUSES = [
-  { units: 12, bonus: 500  },
-  { units: 15, bonus: 1000 },
-  { units: 18, bonus: 1500 },
-  { units: 20, bonus: 2000 },
-  { units: 22, bonus: 2250 },
-  { units: 25, bonus: 3000 },
-  { units: 28, bonus: 3500 },
-  { units: 30, bonus: 4500 },
-];
+const MAX_PER_CAR = 2000;
+const DRAW = 2000;
 
-const TIER_BREAKPOINTS = [10, 15, 21];
-const ALL_BREAKPOINTS = [
-  ...new Set([...TIER_BREAKPOINTS, ...VOLUME_BONUSES.map(v => v.units)])
-].sort((a, b) => a - b);
-
-// ============================================================================
-// HELPERS
-// ============================================================================
-function getTier(units) {
-  if (units < 1) return null;
-  return TIERS.find(t => units >= t.min && units <= t.max);
+function tierForUnitCount(n) {
+  return TIERS.find((t) => n >= t.min && n <= t.max) || TIERS[TIERS.length - 1];
 }
 
-function getVolumeBonus(units) {
-  let bonus = 0;
-  for (const v of VOLUME_BONUSES) if (units >= v.units) bonus = v.bonus;
-  return bonus;
+function currency(n) {
+  return n.toLocaleString("en-US", { style: "currency", currency: "USD" });
 }
 
-function getNextBreakpoint(units) {
-  return ALL_BREAKPOINTS.find(b => b > units) ?? null;
+let nextId = 1;
+function makeDeal() {
+  return { id: nextId++, dealNumber: "", customerName: "", dealDate: "", units: "1", gross: "" };
 }
 
-function fmt(n) {
-  return "$" + Math.round(n).toLocaleString("en-US");
-}
+export default function CommissionTracker() {
+  const [deals, setDeals] = useState([makeDeal()]);
 
-function calc(inputs) {
-  const { units, avgFrontGross, avgBackGross, pack, miniCount, csi, topOverall, topNew, topUsed } = inputs;
+  const totalUnits = deals.reduce((s, d) => {
+    const gross = parseFloat(d.gross);
+    if (isNaN(gross)) return s;
+    return s + (parseFloat(d.units) || 0);
+  }, 0);
 
-  if (units < 1) {
-    return {
-      frontComm: 0, backComm: 0, miniPay: 0, volumeBonus: 0, otherBonuses: 0,
-      commissionTotal: 0, takeHome: MONTHLY_DRAW, draw: MONTHLY_DRAW,
-      tier: null, adjFrontGross: avgFrontGross - pack,
-      effectiveMinis: 0, percentageDeals: 0,
-    };
+  const rows = useMemo(() => {
+    let running = 0;
+    return deals.map((d) => {
+      const gross = parseFloat(d.gross);
+      const valid = !isNaN(gross);
+      const unitVal = parseFloat(d.units) || 0;
+      if (valid) running += unitVal;
+      const tier = valid ? tierForUnitCount(running) : null;
+      const cgp = valid ? gross : 0;
+      const pctPay = valid ? cgp * tier.rate : 0;
+      const basePay = valid ? Math.min(Math.max(pctPay, tier.mini), MAX_PER_CAR) : 0;
+      const commission = valid ? basePay * unitVal : 0;
+      const usedMini = valid && tier.mini > pctPay;
+      return { ...d, valid, running, tier, cgp, commission, usedMini };
+    });
+  }, [deals]);
+
+  const totalCommission = rows.reduce((s, r) => s + r.commission, 0);
+  const payout = totalCommission;
+  const netAfterDraw = payout - DRAW;
+
+  function updateDeal(id, field, value) {
+    setDeals((prev) => prev.map((d) => (d.id === id ? { ...d, [field]: value } : d)));
   }
-
-  const tier = getTier(units);
-  const adjFrontGross = avgFrontGross - pack;
-
-  // Cap mini count at total units
-  const effectiveMinis = Math.min(Math.max(miniCount, 0), units);
-  const percentageDeals = units - effectiveMinis;
-
-  // Front commission: percentage on non-mini deals + flat mini on mini deals
-  // If adjusted front is negative, that deal effectively can't earn % (and can't earn back either)
-  const frontPercentEarned = percentageDeals * Math.max(adjFrontGross, 0) * tier.frontPct;
-  const miniPay = effectiveMinis * tier.mini;
-  const frontComm = frontPercentEarned;
-
-  // Back commission: only on percentage deals where front is positive
-  const backComm = adjFrontGross > 0
-    ? percentageDeals * avgBackGross * tier.backPct
-    : 0;
-
-  // Volume bonus
-  const volumeBonus = getVolumeBonus(units);
-
-  // Other bonuses
-  let otherBonuses = 0;
-  if (csi === "above") otherBonuses += 500;
-  if (csi === "below") otherBonuses -= 500;
-  if (topOverall) otherBonuses += 500;
-  if (topNew)     otherBonuses += 500;
-  if (topUsed)    otherBonuses += 500;
-
-  const commissionTotal = frontComm + backComm + miniPay + volumeBonus + otherBonuses;
-  const takeHome = Math.max(commissionTotal, MONTHLY_DRAW);
-
-  return {
-    frontComm, backComm, miniPay, volumeBonus, otherBonuses,
-    commissionTotal, takeHome, draw: MONTHLY_DRAW,
-    tier, adjFrontGross, effectiveMinis, percentageDeals,
-  };
-}
-
-// ============================================================================
-// COMPONENT
-// ============================================================================
-const STORAGE_KEY = "hyundai-calc-v1";
-
-const FONT_LINK = `
-@import url('https://fonts.googleapis.com/css2?family=Saira+Condensed:wght@600;700;800;900&family=Outfit:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap');
-`;
-
-const styles = {
-  page: {
-    minHeight: "100vh",
-    background: "radial-gradient(ellipse at top, #1a1612 0%, #0d0b09 50%, #0a0907 100%)",
-    color: "#f5f0e8",
-    fontFamily: "'Outfit', system-ui, sans-serif",
-    padding: "1.25rem",
-  },
-  display: { fontFamily: "'Saira Condensed', sans-serif", letterSpacing: "-0.01em" },
-  mono:    { fontFamily: "'JetBrains Mono', monospace" },
-};
-
-export default function CommissionCalculator() {
-  const [units, setUnits] = useState(20);
-  const [avgFrontGross, setAvgFrontGross] = useState(1500);
-  const [avgBackGross, setAvgBackGross] = useState(1200);
-  const [pack, setPack] = useState(750);
-  const [miniCount, setMiniCount] = useState(0);
-  const [csi, setCsi] = useState("none");
-  const [topOverall, setTopOverall] = useState(false);
-  const [topNew, setTopNew] = useState(false);
-  const [topUsed, setTopUsed] = useState(false);
-  const [snapshots, setSnapshots] = useState([]);
-  const [loaded, setLoaded] = useState(false);
-  const [showSave, setShowSave] = useState(false);
-  const [snapName, setSnapName] = useState("");
-
-  // Load persisted state
-  useEffect(() => {
-    (async () => {
-      try {
-        const r = await window.storage.get(STORAGE_KEY);
-        if (r?.value) {
-          const d = JSON.parse(r.value);
-          if (d.units !== undefined) setUnits(d.units);
-          if (d.avgFrontGross !== undefined) setAvgFrontGross(d.avgFrontGross);
-          if (d.avgBackGross !== undefined) setAvgBackGross(d.avgBackGross);
-          if (d.pack !== undefined) setPack(d.pack);
-          if (d.miniCount !== undefined) setMiniCount(d.miniCount);
-          if (d.csi !== undefined) setCsi(d.csi);
-          if (d.topOverall !== undefined) setTopOverall(d.topOverall);
-          if (d.topNew !== undefined) setTopNew(d.topNew);
-          if (d.topUsed !== undefined) setTopUsed(d.topUsed);
-        }
-      } catch (e) {}
-      try {
-        const s = await window.storage.list("snap:");
-        if (s?.keys) {
-          const loaded = await Promise.all(
-            s.keys.map(async k => {
-              try {
-                const v = await window.storage.get(k);
-                return { key: k, ...JSON.parse(v.value) };
-              } catch { return null; }
-            })
-          );
-          setSnapshots(loaded.filter(Boolean).sort((a,b) => b.savedAt - a.savedAt));
-        }
-      } catch (e) {}
-      setLoaded(true);
-    })();
-  }, []);
-
-  // Persist inputs
-  useEffect(() => {
-    if (!loaded) return;
-    const data = { units, avgFrontGross, avgBackGross, pack, miniCount, csi, topOverall, topNew, topUsed };
-    window.storage.set(STORAGE_KEY, JSON.stringify(data)).catch(() => {});
-  }, [loaded, units, avgFrontGross, avgBackGross, pack, miniCount, csi, topOverall, topNew, topUsed]);
-
-  const inputs = { units, avgFrontGross, avgBackGross, pack, miniCount, csi, topOverall, topNew, topUsed };
-  const r = useMemo(() => calc(inputs), [units, avgFrontGross, avgBackGross, pack, miniCount, csi, topOverall, topNew, topUsed]);
-
-  // Next-tier preview
-  const nextBP = getNextBreakpoint(units);
-  const nextR = nextBP ? calc({ ...inputs, units: nextBP }) : null;
-  const nextDelta = nextR ? nextR.commissionTotal - r.commissionTotal : 0;
-
-  async function saveSnapshot() {
-    if (!snapName.trim()) return;
-    const key = "snap:" + Date.now();
-    const data = {
-      name: snapName.trim(),
-      savedAt: Date.now(),
-      units, avgFrontGross, avgBackGross, pack, miniCount, csi,
-      topOverall, topNew, topUsed,
-      takeHome: r.takeHome, commissionTotal: r.commissionTotal,
-    };
-    try {
-      await window.storage.set(key, JSON.stringify(data));
-      setSnapshots([{ key, ...data }, ...snapshots]);
-      setSnapName("");
-      setShowSave(false);
-    } catch (e) {}
+  function addDeal() {
+    setDeals((prev) => [...prev, makeDeal()]);
   }
-
-  async function deleteSnapshot(key) {
-    try {
-      await window.storage.delete(key);
-      setSnapshots(snapshots.filter(s => s.key !== key));
-    } catch (e) {}
-  }
-
-  function loadSnapshot(s) {
-    setUnits(s.units);
-    setAvgFrontGross(s.avgFrontGross);
-    setAvgBackGross(s.avgBackGross);
-    setPack(s.pack);
-    setMiniCount(s.miniCount);
-    setCsi(s.csi);
-    setTopOverall(s.topOverall);
-    setTopNew(s.topNew);
-    setTopUsed(s.topUsed);
+  function removeDeal(id) {
+    setDeals((prev) => (prev.length > 1 ? prev.filter((d) => d.id !== id) : prev));
   }
 
   return (
     <div style={styles.page}>
-      <style>{FONT_LINK}{`
-        input[type="range"] {
-          -webkit-appearance: none; appearance: none; height: 4px;
-          background: #2a2724; border-radius: 2px; outline: none;
-        }
-        input[type="range"]::-webkit-slider-thumb {
-          -webkit-appearance: none; appearance: none;
-          width: 22px; height: 22px; border-radius: 50%;
-          background: #f5b800; cursor: pointer;
-          box-shadow: 0 0 0 4px rgba(245, 184, 0, 0.15), 0 2px 8px rgba(0,0,0,0.4);
-          transition: transform 0.1s;
-        }
-        input[type="range"]::-webkit-slider-thumb:hover { transform: scale(1.1); }
-        input[type="range"]::-moz-range-thumb {
-          width: 22px; height: 22px; border-radius: 50%;
-          background: #f5b800; cursor: pointer; border: none;
-          box-shadow: 0 0 0 4px rgba(245, 184, 0, 0.15);
-        }
-        .num-input {
-          background: #14110e; border: 1px solid #2a2724; border-radius: 6px;
-          color: #f5f0e8; padding: 0.5rem 0.75rem; width: 100%;
-          font-family: 'JetBrains Mono', monospace; font-size: 0.95rem;
-          transition: border-color 0.15s;
-        }
-        .num-input:focus { outline: none; border-color: #f5b800; }
-        .seg-btn {
-          flex: 1; padding: 0.5rem; background: #14110e; border: 1px solid #2a2724;
-          color: #807a72; cursor: pointer; font-family: 'Outfit', sans-serif;
-          font-size: 0.8rem; font-weight: 500; transition: all 0.15s;
-          text-transform: uppercase; letter-spacing: 0.05em;
-        }
-        .seg-btn:hover { color: #f5f0e8; border-color: #3d3833; }
-        .seg-btn.active-pos { background: #2d4a2a; border-color: #5fb878; color: #b5e3b8; }
-        .seg-btn.active-neg { background: #4a2624; border-color: #d97757; color: #f0b8a8; }
-        .seg-btn.active-neutral { background: #2a2724; color: #f5f0e8; border-color: #3d3833; }
-        .toggle-pill {
-          padding: 0.5rem 0.85rem; background: #14110e; border: 1px solid #2a2724;
-          color: #807a72; cursor: pointer; border-radius: 999px;
-          font-family: 'Outfit', sans-serif; font-size: 0.78rem; font-weight: 500;
-          transition: all 0.15s; letter-spacing: 0.02em;
-        }
-        .toggle-pill.active { background: rgba(245,184,0,0.12); border-color: #f5b800; color: #f5b800; }
-        .breakpoint-tick {
-          position: absolute; width: 2px; height: 8px; background: #3d3833;
-          top: 50%; transform: translateY(-50%); pointer-events: none;
-        }
-        .breakpoint-tick.passed { background: #f5b800; }
-      `}</style>
-
-      <div style={{ maxWidth: 540, margin: "0 auto" }}>
-        {/* HEADER */}
-        <div style={{ marginBottom: "1.5rem" }}>
-          <div style={{ ...styles.mono, fontSize: "0.7rem", color: "#807a72", letterSpacing: "0.15em", textTransform: "uppercase", marginBottom: "0.25rem" }}>
-            Hyundai of Cumming · Sales
-          </div>
-          <h1 style={{ ...styles.display, fontSize: "2rem", fontWeight: 800, margin: 0, lineHeight: 1, textTransform: "uppercase" }}>
-            Commission <span style={{ color: "#f5b800" }}>Calculator</span>
-          </h1>
-        </div>
-
-        {/* HERO RESULT */}
-        <div style={{
-          background: "linear-gradient(135deg, #1a1612 0%, #14110e 100%)",
-          border: "1px solid #2a2724", borderRadius: 12, padding: "1.5rem",
-          marginBottom: "1rem", position: "relative", overflow: "hidden",
-        }}>
-          <div style={{
-            position: "absolute", top: 0, right: 0, width: 200, height: 200,
-            background: "radial-gradient(circle, rgba(245,184,0,0.08) 0%, transparent 70%)",
-            pointerEvents: "none",
-          }} />
-          <div style={{ position: "relative" }}>
-            <div style={{ fontSize: "0.7rem", color: "#807a72", letterSpacing: "0.15em", textTransform: "uppercase", marginBottom: "0.4rem" }}>
-              Projected Take-Home
-            </div>
-            <div style={{ ...styles.display, fontSize: "3.5rem", fontWeight: 800, color: "#f5b800", lineHeight: 1, marginBottom: "0.5rem" }}>
-              {fmt(r.takeHome)}
-            </div>
-            <div style={{ ...styles.mono, fontSize: "0.78rem", color: "#a8a098" }}>
-              {units} units · {r.tier?.label ?? "—"} ·{" "}
-              {r.commissionTotal > MONTHLY_DRAW
-                ? <span style={{ color: "#5fb878" }}>commission beats draw</span>
-                : <span style={{ color: "#d97757" }}>draw protects floor</span>}
-            </div>
-            {nextBP && nextDelta > 0 && (
-              <div style={{
-                marginTop: "1rem", paddingTop: "1rem", borderTop: "1px solid #2a2724",
-                display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.75rem",
-              }}>
-                <div>
-                  <div style={{ fontSize: "0.7rem", color: "#807a72", textTransform: "uppercase", letterSpacing: "0.1em" }}>
-                    Push to {nextBP} units
-                  </div>
-                  <div style={{ ...styles.mono, fontSize: "0.85rem", color: "#f5f0e8", marginTop: "0.15rem" }}>
-                    +{nextBP - units} more {nextBP - units === 1 ? "unit" : "units"}
-                  </div>
-                </div>
-                <div style={{ ...styles.display, fontSize: "1.4rem", fontWeight: 700, color: "#5fb878" }}>
-                  +{fmt(nextDelta)}
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* UNITS SLIDER */}
-        <Card>
-          <Label>Units this month</Label>
-          <div style={{ display: "flex", alignItems: "baseline", gap: "0.5rem", marginBottom: "0.85rem" }}>
-            <div style={{ ...styles.display, fontSize: "2.75rem", fontWeight: 800, color: "#f5f0e8", lineHeight: 1 }}>
-              {units}
-            </div>
-            <div style={{ ...styles.mono, fontSize: "0.75rem", color: "#807a72" }}>/ 35</div>
-          </div>
-          <div style={{ position: "relative" }}>
-            <input
-              type="range" min={0} max={35} value={units}
-              onChange={e => setUnits(parseInt(e.target.value))}
-              style={{ width: "100%" }}
-            />
-            <div style={{ position: "relative", height: 14, marginTop: 4 }}>
-              {ALL_BREAKPOINTS.map(bp => (
-                <div key={bp}
-                  className={`breakpoint-tick ${units >= bp ? "passed" : ""}`}
-                  style={{ left: `calc(${(bp / 35) * 100}% - 1px)` }}
-                />
-              ))}
-            </div>
-          </div>
-          <div style={{ display: "flex", justifyContent: "space-between", ...styles.mono, fontSize: "0.7rem", color: "#807a72", marginTop: "0.25rem" }}>
-            <span>0</span><span>10</span><span>15</span><span>21</span><span>30</span>
-          </div>
-        </Card>
-
-        {/* DEAL ECONOMICS */}
-        <Card>
-          <Label>Deal economics (per unit avg)</Label>
-          <Row label="Avg front gross" hint="Before pack">
-            <DollarInput value={avgFrontGross} onChange={setAvgFrontGross} />
-          </Row>
-          <Row label="Pack" hint="Dealer fee taken off front">
-            <DollarInput value={pack} onChange={setPack} />
-          </Row>
-          <Row label="Avg back gross" hint="F&I, warranties, etc.">
-            <DollarInput value={avgBackGross} onChange={setAvgBackGross} />
-          </Row>
-          <div style={{
-            marginTop: "0.5rem", padding: "0.65rem 0.85rem", background: "#0d0b09",
-            borderRadius: 6, ...styles.mono, fontSize: "0.78rem",
-            color: r.adjFrontGross >= 0 ? "#a8a098" : "#d97757",
-          }}>
-            Adjusted front (after pack): {fmt(r.adjFrontGross)}
-            {r.adjFrontGross < 0 && " · negative front kills back %"}
-          </div>
-        </Card>
-
-        {/* MINI DEALS */}
-        <Card>
-          <Label>Mini deals</Label>
-          <div style={{ ...styles.mono, fontSize: "0.72rem", color: "#807a72", marginBottom: "0.6rem" }}>
-            Deals where the % comes out lower than the mini and you take the flat
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
-            <input
-              type="number" min={0} max={units} value={miniCount}
-              onChange={e => setMiniCount(Math.max(0, parseInt(e.target.value) || 0))}
-              className="num-input" style={{ width: 80 }}
-            />
-            <div style={{ ...styles.mono, fontSize: "0.78rem", color: "#a8a098" }}>
-              of {units} · {r.percentageDeals} on % · {fmt(r.tier?.mini ?? 0)} ea
-            </div>
-          </div>
-        </Card>
-
-        {/* BONUSES */}
-        <Card>
-          <Label>Monthly bonuses</Label>
-          <div style={{ marginBottom: "0.85rem" }}>
-            <div style={{ ...styles.mono, fontSize: "0.72rem", color: "#807a72", marginBottom: "0.4rem", textTransform: "uppercase", letterSpacing: "0.08em" }}>
-              CSI
-            </div>
-            <div style={{ display: "flex", gap: 0, borderRadius: 6, overflow: "hidden" }}>
-              <button className={`seg-btn ${csi === "above" ? "active-pos" : ""}`} onClick={() => setCsi("above")}>
-                Above (+$500)
-              </button>
-              <button className={`seg-btn ${csi === "none" ? "active-neutral" : ""}`} onClick={() => setCsi("none")}>
-                Neutral
-              </button>
-              <button className={`seg-btn ${csi === "below" ? "active-neg" : ""}`} onClick={() => setCsi("below")}>
-                Below (–$500)
-              </button>
-            </div>
-          </div>
+      <div style={styles.wrap}>
+        {/* Header */}
+        <div style={styles.header}>
           <div>
-            <div style={{ ...styles.mono, fontSize: "0.72rem", color: "#807a72", marginBottom: "0.4rem", textTransform: "uppercase", letterSpacing: "0.08em" }}>
-              Top sales bonuses
-            </div>
-            <div style={{ display: "flex", flexWrap: "wrap", gap: "0.4rem" }}>
-              <button className={`toggle-pill ${topOverall ? "active" : ""}`} onClick={() => setTopOverall(!topOverall)}>
-                Top Overall +$500
-              </button>
-              <button className={`toggle-pill ${topNew ? "active" : ""}`} onClick={() => setTopNew(!topNew)}>
-                Top New +$500
-              </button>
-              <button className={`toggle-pill ${topUsed ? "active" : ""}`} onClick={() => setTopUsed(!topUsed)}>
-                Top Used +$500
-              </button>
-            </div>
+            <div style={styles.eyebrow}>ALM KIA SOUTH · SALES ASSOCIATE PAY PLAN</div>
+            <h1 style={styles.h1}>Commission Tracker</h1>
+            <div style={styles.sub}>Effective Nov 2025 · Gross Profit → Commission, no pack deduction</div>
           </div>
-        </Card>
+        </div>
 
-        {/* BREAKDOWN */}
-        <Card>
-          <Label>Earnings breakdown</Label>
-          <BreakdownLine label="Front commission" sublabel={r.tier ? `${r.percentageDeals} × ${(r.tier.frontPct*100)}% × ${fmt(Math.max(r.adjFrontGross,0))}` : "—"} value={r.frontComm} />
-          <BreakdownLine label="Back commission" sublabel={r.tier ? `${r.percentageDeals} × ${(r.tier.backPct*100)}% × ${fmt(avgBackGross)}` : "—"} value={r.backComm} />
-          <BreakdownLine label="Mini deal pay" sublabel={`${r.effectiveMinis} × ${fmt(r.tier?.mini ?? 0)}`} value={r.miniPay} />
-          <BreakdownLine label="Volume bonus" sublabel={r.volumeBonus > 0 ? `${units} units tier` : "Not earned"} value={r.volumeBonus} />
-          <BreakdownLine label="Other bonuses" sublabel="CSI + top sales" value={r.otherBonuses} signed />
-          <div style={{ borderTop: "1px solid #2a2724", marginTop: "0.65rem", paddingTop: "0.75rem", display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
-            <div style={{ ...styles.display, fontSize: "0.95rem", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.05em" }}>
-              Commission total
-            </div>
-            <div style={{ ...styles.mono, fontSize: "1.15rem", fontWeight: 700, color: "#f5f0e8" }}>
-              {fmt(r.commissionTotal)}
-            </div>
+        {/* Hero commission total */}
+        <div style={styles.hero}>
+          <div style={styles.heroLabel}>Total commission earned this month</div>
+          <div style={styles.heroNumber}>{currency(totalCommission)}</div>
+          <div style={styles.heroSub}>
+            across {totalUnits} {totalUnits === 1 ? "unit" : "units"}
           </div>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginTop: "0.4rem" }}>
-            <div style={{ ...styles.mono, fontSize: "0.78rem", color: "#807a72" }}>
-              Monthly draw floor
-            </div>
-            <div style={{ ...styles.mono, fontSize: "0.85rem", color: "#807a72" }}>
-              {fmt(MONTHLY_DRAW)}
-            </div>
-          </div>
-        </Card>
+        </div>
 
-        {/* SAVE / TRACKER */}
-        <Card>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: snapshots.length || showSave ? "0.85rem" : 0 }}>
-            <Label noMargin>Saved months</Label>
-            {!showSave && (
-              <button onClick={() => setShowSave(true)} style={{
-                background: "transparent", border: "1px solid #2a2724", color: "#f5b800",
-                padding: "0.4rem 0.85rem", borderRadius: 999, cursor: "pointer",
-                fontSize: "0.78rem", fontFamily: "'Outfit', sans-serif", fontWeight: 500,
-              }}>
-                + Save snapshot
-              </button>
-            )}
-          </div>
-          {showSave && (
-            <div style={{ display: "flex", gap: "0.5rem", marginBottom: snapshots.length ? "0.85rem" : 0 }}>
-              <input
-                value={snapName} onChange={e => setSnapName(e.target.value)}
-                placeholder="e.g. April 2026"
-                className="num-input" style={{ flex: 1, fontFamily: "'Outfit', sans-serif" }}
-                onKeyDown={e => e.key === "Enter" && saveSnapshot()}
-                autoFocus
-              />
-              <button onClick={saveSnapshot} style={{
-                background: "#f5b800", border: "none", color: "#0d0b09",
-                padding: "0 1rem", borderRadius: 6, cursor: "pointer",
-                fontWeight: 600, fontFamily: "'Outfit', sans-serif", fontSize: "0.85rem",
-              }}>
-                Save
-              </button>
-              <button onClick={() => { setShowSave(false); setSnapName(""); }} style={{
-                background: "transparent", border: "1px solid #2a2724", color: "#807a72",
-                padding: "0 0.85rem", borderRadius: 6, cursor: "pointer", fontSize: "0.85rem",
-              }}>
-                ✕
-              </button>
+        {/* Deals table */}
+        <div style={styles.card}>
+          <div style={styles.cardHeadRow}>
+            <div style={styles.cardHeadTitle}>
+              <Car size={16} style={{ marginRight: 8, verticalAlign: "-3px" }} />
+              Deals this month
             </div>
-          )}
-          {snapshots.map(s => (
-            <div key={s.key} style={{
-              display: "flex", justifyContent: "space-between", alignItems: "center",
-              padding: "0.65rem 0", borderBottom: "1px solid #1f1c19",
-            }}>
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <div style={{ fontSize: "0.9rem", fontWeight: 500, color: "#f5f0e8" }}>{s.name}</div>
-                <div style={{ ...styles.mono, fontSize: "0.7rem", color: "#807a72" }}>
-                  {s.units} units · {fmt(s.takeHome)}
-                </div>
+            <button style={styles.addBtn} onClick={addDeal}>
+              <Plus size={15} style={{ marginRight: 6, verticalAlign: "-3px" }} />
+              Add deal
+            </button>
+          </div>
+
+          {rows.map((r, i) => (
+            <div key={r.id} style={styles.dealCard}>
+              <div style={styles.dealCardTop}>
+                <span style={styles.dealIndex}>Deal {i + 1}</span>
+                <button style={styles.trashBtn} onClick={() => removeDeal(r.id)} aria-label="Remove deal">
+                  <Trash2 size={15} />
+                </button>
               </div>
-              <button onClick={() => loadSnapshot(s)} style={{
-                background: "transparent", border: "1px solid #2a2724", color: "#a8a098",
-                padding: "0.3rem 0.7rem", borderRadius: 999, cursor: "pointer", fontSize: "0.72rem",
-                marginRight: "0.4rem",
-              }}>
-                Load
-              </button>
-              <button onClick={() => deleteSnapshot(s.key)} style={{
-                background: "transparent", border: "none", color: "#807a72",
-                cursor: "pointer", fontSize: "1rem", padding: "0.3rem 0.4rem",
-              }}>
-                ×
-              </button>
+
+              <div style={styles.fieldGrid}>
+                <Field label="Deal number">
+                  <input
+                    style={styles.input}
+                    placeholder="e.g. 48213"
+                    value={r.dealNumber}
+                    onChange={(e) => updateDeal(r.id, "dealNumber", e.target.value)}
+                  />
+                </Field>
+                <Field label="Customer name">
+                  <input
+                    style={styles.input}
+                    placeholder="e.g. J. Rivera"
+                    value={r.customerName}
+                    onChange={(e) => updateDeal(r.id, "customerName", e.target.value)}
+                  />
+                </Field>
+                <Field label="Deal date">
+                  <input
+                    type="date"
+                    style={styles.input}
+                    value={r.dealDate}
+                    onChange={(e) => updateDeal(r.id, "dealDate", e.target.value)}
+                  />
+                </Field>
+                <Field label="Unit count">
+                  <select
+                    style={styles.input}
+                    value={r.units}
+                    onChange={(e) => updateDeal(r.id, "units", e.target.value)}
+                  >
+                    <option value="1">1</option>
+                    <option value="0.5">0.5</option>
+                  </select>
+                </Field>
+                <Field label="Gross profit">
+                  <div style={styles.moneyInputWrap}>
+                    <span style={styles.moneyPrefix}>$</span>
+                    <input
+                      style={styles.moneyInput}
+                      placeholder="0"
+                      inputMode="decimal"
+                      value={r.gross}
+                      onChange={(e) => updateDeal(r.id, "gross", e.target.value.replace(/[^0-9.]/g, ""))}
+                    />
+                  </div>
+                </Field>
+              </div>
+
+              <div style={styles.dealResultRow}>
+                {r.valid ? (
+                  <span style={styles.tierPill}>
+                    {r.tier.label} · {r.usedMini ? `$${r.tier.mini} min` : `${Math.round(r.tier.rate * 100)}%`}
+                  </span>
+                ) : (
+                  <span style={styles.tierPillEmpty}>Enter gross to calculate</span>
+                )}
+                <span style={styles.dealCommission}>{r.valid ? currency(r.commission) : "—"}</span>
+              </div>
             </div>
           ))}
-          {!snapshots.length && !showSave && (
-            <div style={{ ...styles.mono, fontSize: "0.75rem", color: "#807a72", textAlign: "center", padding: "0.5rem 0" }}>
-              No saved months yet
-            </div>
-          )}
-        </Card>
+        </div>
 
-        {/* FINE PRINT */}
-        <div style={{ ...styles.mono, fontSize: "0.68rem", color: "#5d574f", lineHeight: 1.6, marginTop: "1.5rem", padding: "0 0.25rem" }}>
-          Estimates only. Pack value is your input — confirm with your GM. Back % requires
-          positive front per plan. Volume bonus is not stackable. Draw is treated as a floor;
-          your store may treat it as recoverable.
+        {/* Summary */}
+        <div style={styles.summaryGrid}>
+          <SummaryCard icon={<Car size={16} />} label="Units this month" value={totalUnits} />
+          <SummaryCard icon={<DollarSign size={16} />} label="Commission earned" value={currency(totalCommission)} />
+          <SummaryCard
+            icon={<DollarSign size={16} />}
+            label="Payout"
+            value={currency(payout)}
+            highlight
+          />
+        </div>
+
+        <div style={styles.reconcileCard}>
+          <div style={styles.reconcileRow}>
+            <span>Monthly draw (paid in advance, reconciled on the 15th)</span>
+            <span>{currency(DRAW)}</span>
+          </div>
+          <div style={styles.reconcileRow}>
+            <span>Commission / payout earned</span>
+            <span>{currency(payout)}</span>
+          </div>
+          <div style={{ ...styles.reconcileRow, ...styles.reconcileTotal }}>
+            <span>{netAfterDraw >= 0 ? "Commission check due" : "Deficit carried to next month"}</span>
+            <span style={{ color: netAfterDraw >= 0 ? "#1a7f4e" : "#c0392b" }}>
+              {currency(Math.abs(netAfterDraw))}
+            </span>
+          </div>
+        </div>
+
+        <div style={styles.footnote}>
+          Max commission per car is capped at {currency(MAX_PER_CAR)}. Tier is based on cumulative units sold this
+          month at the time each deal is entered — rate can move up mid-month as your count crosses a threshold. A
+          0.5-unit deal pays half of what the same deal would pay as a full unit.
         </div>
       </div>
     </div>
   );
 }
 
-// ============================================================================
-// SUB-COMPONENTS
-// ============================================================================
-function Card({ children }) {
+function Field({ label, children }) {
   return (
-    <div style={{
-      background: "#14110e", border: "1px solid #2a2724", borderRadius: 12,
-      padding: "1.1rem 1.15rem", marginBottom: "0.85rem",
-    }}>
+    <label style={styles.fieldWrap}>
+      <span style={styles.fieldLabel}>{label}</span>
       {children}
-    </div>
+    </label>
   );
 }
 
-function Label({ children, noMargin }) {
+function SummaryCard({ icon, label, value, highlight }) {
   return (
-    <div style={{
-      fontFamily: "'Saira Condensed', sans-serif", fontSize: "0.85rem", fontWeight: 700,
-      textTransform: "uppercase", letterSpacing: "0.08em", color: "#a8a098",
-      marginBottom: noMargin ? 0 : "0.75rem",
-    }}>
-      {children}
-    </div>
-  );
-}
-
-function Row({ label, hint, children }) {
-  return (
-    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.75rem", marginBottom: "0.65rem" }}>
-      <div style={{ flex: 1, minWidth: 0 }}>
-        <div style={{ fontSize: "0.88rem", color: "#f5f0e8" }}>{label}</div>
-        {hint && <div style={{ fontSize: "0.7rem", color: "#807a72", marginTop: "0.1rem" }}>{hint}</div>}
-      </div>
-      <div style={{ width: 130 }}>{children}</div>
-    </div>
-  );
-}
-
-function DollarInput({ value, onChange }) {
-  return (
-    <div style={{ position: "relative" }}>
-      <span style={{
-        position: "absolute", left: 12, top: "50%", transform: "translateY(-50%)",
-        color: "#807a72", fontFamily: "'JetBrains Mono', monospace", fontSize: "0.9rem", pointerEvents: "none",
-      }}>$</span>
-      <input
-        type="number" value={value}
-        onChange={e => onChange(Math.max(0, parseInt(e.target.value) || 0))}
-        className="num-input" style={{ paddingLeft: "1.6rem", textAlign: "right" }}
-      />
-    </div>
-  );
-}
-
-function BreakdownLine({ label, sublabel, value, signed }) {
-  const isZero = !value;
-  const display = signed
-    ? (value > 0 ? "+" + fmt(value) : value < 0 ? "–" + fmt(Math.abs(value)) : "$0")
-    : fmt(value);
-  const color = signed && value < 0 ? "#d97757" : isZero ? "#5d574f" : "#f5f0e8";
-  return (
-    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", padding: "0.4rem 0" }}>
-      <div style={{ flex: 1, minWidth: 0 }}>
-        <div style={{ fontSize: "0.85rem", color: isZero ? "#807a72" : "#f5f0e8" }}>{label}</div>
-        <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: "0.7rem", color: "#5d574f", marginTop: "0.1rem" }}>
-          {sublabel}
-        </div>
-      </div>
-      <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: "0.95rem", fontWeight: 500, color }}>
-        {display}
+    <div style={{ ...styles.summaryCard, ...(highlight ? styles.summaryCardHighlight : {}) }}>
+      <div style={{ ...styles.summaryIcon, ...(highlight ? { color: "#d4a94a" } : {}) }}>{icon}</div>
+      <div>
+        <div style={{ ...styles.summaryLabel, ...(highlight ? { color: "#c9d3e6" } : {}) }}>{label}</div>
+        <div style={{ ...styles.summaryValue, ...(highlight ? { color: "#fff" } : {}) }}>{value}</div>
       </div>
     </div>
   );
 }
+
+const styles = {
+  page: {
+    minHeight: "100vh",
+    background: "#f4f6fa",
+    fontFamily:
+      "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+    padding: "32px 16px",
+    boxSizing: "border-box",
+  },
+  wrap: { maxWidth: 880, margin: "0 auto" },
+  header: {
+    display: "flex",
+    justifyContent: "space-between",
+    alignItems: "flex-end",
+    flexWrap: "wrap",
+    gap: 16,
+    marginBottom: 20,
+  },
+  eyebrow: {
+    fontSize: 11,
+    fontWeight: 700,
+    letterSpacing: "0.08em",
+    color: "#c0392b",
+    marginBottom: 6,
+  },
+  h1: { fontSize: 30, fontWeight: 800, color: "#0f1b2d", margin: 0, letterSpacing: "-0.02em" },
+  sub: { fontSize: 13.5, color: "#5b667a", marginTop: 4 },
+
+  hero: {
+    background: "#0f1b2d",
+    borderRadius: 16,
+    padding: "36px 32px 32px",
+    marginBottom: 24,
+    boxShadow: "0 6px 20px rgba(15,27,45,0.18)",
+  },
+  heroLabel: {
+    fontSize: 12,
+    fontWeight: 700,
+    letterSpacing: "0.06em",
+    color: "#9fb0cc",
+    textTransform: "uppercase",
+  },
+  heroNumber: {
+    fontSize: 96,
+    fontWeight: 800,
+    color: "#fff",
+    letterSpacing: "-0.03em",
+    lineHeight: 1,
+    marginTop: 10,
+  },
+  heroSub: {
+    fontSize: 13.5,
+    color: "#d4a94a",
+    fontWeight: 600,
+    marginTop: 8,
+  },
+  card: {
+    background: "#fff",
+    borderRadius: 14,
+    border: "1px solid #e3e8f0",
+    padding: 16,
+    marginBottom: 16,
+  },
+  cardHeadRow: {
+    display: "flex",
+    justifyContent: "space-between",
+    alignItems: "center",
+    marginBottom: 12,
+  },
+  cardHeadTitle: { fontSize: 14.5, fontWeight: 700, color: "#0f1b2d" },
+  addBtn: {
+    display: "flex",
+    alignItems: "center",
+    background: "#0f1b2d",
+    color: "#fff",
+    border: "none",
+    borderRadius: 8,
+    padding: "8px 14px",
+    fontSize: 13,
+    fontWeight: 600,
+    cursor: "pointer",
+  },
+  dealCard: {
+    border: "1px solid #e3e8f0",
+    borderRadius: 12,
+    padding: 14,
+    marginBottom: 10,
+  },
+  dealCardTop: {
+    display: "flex",
+    justifyContent: "space-between",
+    alignItems: "center",
+    marginBottom: 10,
+  },
+  dealIndex: { fontSize: 12, fontWeight: 700, color: "#8a94a6", letterSpacing: "0.03em" },
+  fieldGrid: {
+    display: "grid",
+    gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))",
+    gap: 10,
+  },
+  fieldWrap: { display: "flex", flexDirection: "column", gap: 4 },
+  fieldLabel: { fontSize: 11, fontWeight: 700, color: "#8a94a6", letterSpacing: "0.02em" },
+  dealResultRow: {
+    display: "flex",
+    justifyContent: "space-between",
+    alignItems: "center",
+    marginTop: 12,
+    paddingTop: 10,
+    borderTop: "1px dashed #e3e8f0",
+  },
+  dealCommission: { fontSize: 15, fontWeight: 700, color: "#1a2740" },
+  th: { fontSize: 11, fontWeight: 700, color: "#8a94a6", letterSpacing: "0.03em" },
+  td: { fontSize: 13.5 },
+  input: {
+    width: "100%",
+    border: "1px solid #e3e8f0",
+    borderRadius: 7,
+    padding: "7px 10px",
+    fontSize: 13.5,
+    boxSizing: "border-box",
+    outline: "none",
+    color: "#1a2740",
+    background: "#fff",
+  },
+  moneyInputWrap: {
+    display: "flex",
+    alignItems: "center",
+    border: "1px solid #e3e8f0",
+    borderRadius: 7,
+    padding: "0 10px",
+  },
+  moneyPrefix: { color: "#8a94a6", fontSize: 13.5, marginRight: 2 },
+  moneyInput: {
+    border: "none",
+    outline: "none",
+    padding: "7px 0",
+    fontSize: 13.5,
+    width: "100%",
+    color: "#1a2740",
+  },
+  tierPill: {
+    fontSize: 11.5,
+    fontWeight: 600,
+    color: "#0f1b2d",
+    background: "#eef1f7",
+    borderRadius: 20,
+    padding: "3px 9px",
+    whiteSpace: "nowrap",
+  },
+  tierPillEmpty: { color: "#c3cad8", fontSize: 13 },
+  trashBtn: {
+    background: "none",
+    border: "none",
+    color: "#c3cad8",
+    cursor: "pointer",
+    padding: 4,
+  },
+
+  summaryGrid: {
+    display: "grid",
+    gridTemplateColumns: "repeat(3, 1fr)",
+    gap: 10,
+    marginBottom: 16,
+  },
+  summaryCard: {
+    background: "#fff",
+    border: "1px solid #e3e8f0",
+    borderRadius: 12,
+    padding: "14px 14px",
+    display: "flex",
+    gap: 10,
+    alignItems: "flex-start",
+  },
+  summaryCardHighlight: {
+    background: "#0f1b2d",
+    borderColor: "#0f1b2d",
+  },
+  summaryIcon: { color: "#8a94a6", marginTop: 2 },
+  summaryLabel: { fontSize: 11, color: "#8a94a6", fontWeight: 600 },
+  summaryValue: { fontSize: 17, fontWeight: 800, color: "#0f1b2d", marginTop: 2 },
+
+  reconcileCard: {
+    background: "#fff",
+    border: "1px solid #e3e8f0",
+    borderRadius: 12,
+    padding: "16px 18px",
+    marginBottom: 12,
+  },
+  reconcileRow: {
+    display: "flex",
+    justifyContent: "space-between",
+    fontSize: 13.5,
+    color: "#3a4356",
+    padding: "6px 0",
+  },
+  reconcileTotal: {
+    borderTop: "1px solid #e3e8f0",
+    marginTop: 4,
+    paddingTop: 10,
+    fontWeight: 700,
+    fontSize: 15,
+  },
+
+  footnote: { fontSize: 12, color: "#8a94a6", lineHeight: 1.5, padding: "0 4px 20px" },
+};
